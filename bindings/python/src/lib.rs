@@ -1846,11 +1846,14 @@ impl Open {
         let array: Py<PyAny> = Python::attach(|py| -> PyResult<Py<PyAny>> {
             let pyarray = PyByteArray::new_with(py, nbytes, |dst| {
                 if !dst.is_empty() {
-                    read_exact_at(file, dst, file_offset).map_err(|e| {
-                        SafetensorError::new_err(format!(
-                            "Could not read tensor {name} from file: {e}"
-                        ))
-                    })?;
+                    // The newly allocated bytearray is not reachable from Python yet,
+                    // so releasing the Global Interpreter Lock during the read is safe.
+                    py.detach(|| read_exact_at(file, dst, file_offset))
+                        .map_err(|e| {
+                            SafetensorError::new_err(format!(
+                                "Could not read tensor {name} from file: {e}"
+                            ))
+                        })?;
                 }
                 Ok(())
             })?;
@@ -1964,8 +1967,10 @@ impl Open {
                     dst.copy_from_slice(&mmap[self.offset + begin..self.offset + end]);
                 }
                 Storage::Pread(file) => {
-                    read_exact_at(file, dst, (self.offset + begin) as u64)
-                        .map_err(|e| SafetensorError::new_err(format!("pread for {name}: {e}")))?;
+                    Python::attach(|py| {
+                        py.detach(|| read_exact_at(file, dst, (self.offset + begin) as u64))
+                    })
+                    .map_err(|e| SafetensorError::new_err(format!("pread for {name}: {e}")))?;
                 }
                 Storage::Torch(storage) => Python::attach(|py| -> PyResult<()> {
                     let storage_obj = storage
@@ -2533,17 +2538,22 @@ impl PySafeSlice {
                     }
                 }
                 Storage::Pread(file) => {
-                    let mut dst_off = 0usize;
-                    for &(src_lo, src_hi) in &ranges {
-                        let len = src_hi - src_lo;
-                        read_exact_at(
-                            file,
-                            &mut dst[dst_off..dst_off + len],
-                            (tensor_base + src_lo) as u64,
-                        )
+                    slices
+                        .py()
+                        .detach(|| -> std::io::Result<()> {
+                            let mut dst_off = 0usize;
+                            for &(src_lo, src_hi) in &ranges {
+                                let len = src_hi - src_lo;
+                                read_exact_at(
+                                    file,
+                                    &mut dst[dst_off..dst_off + len],
+                                    (tensor_base + src_lo) as u64,
+                                )?;
+                                dst_off += len;
+                            }
+                            Ok(())
+                        })
                         .map_err(|e| SafetensorError::new_err(format!("pread for slice: {e}")))?;
-                        dst_off += len;
-                    }
                 }
                 Storage::Torch(storage) => Python::attach(|py| -> PyResult<()> {
                     let storage_obj = storage
@@ -2642,14 +2652,21 @@ impl PySafeSlice {
             Storage::Pread(file) => {
                 let (begin, end) = self.info.data_offsets;
                 let nbytes = end - begin;
-                let mut data = vec![0u8; nbytes];
-                if nbytes > 0 {
-                    read_exact_at(file, &mut data, (self.offset + begin) as u64).map_err(|e| {
+                let file_offset = (self.offset + begin) as u64;
+                let data = slices
+                    .py()
+                    .detach(|| -> std::io::Result<Vec<u8>> {
+                        let mut data = vec![0u8; nbytes];
+                        if nbytes > 0 {
+                            read_exact_at(file, &mut data, file_offset)?;
+                        }
+                        Ok(data)
+                    })
+                    .map_err(|e| {
                         SafetensorError::new_err(format!(
                             "Could not read tensor bytes for slicing: {e}"
                         ))
                     })?;
-                }
                 self.slice_bytes_to_tensor(slices, &data)
             }
             Storage::Torch(storage) => Python::attach(|py| -> PyResult<Py<PyAny>> {

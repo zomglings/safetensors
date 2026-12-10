@@ -310,6 +310,121 @@ class PreadBackendTests(unittest.TestCase):
                 self.assertEqual(got.shape, expected.shape, k)
                 np.testing.assert_array_equal(got, expected)
 
+    def test_get_tensor_and_slice_release_gil(self):
+        from safetensors.numpy import save_file as save_np
+
+        path = os.path.join(self.tempdir.name, "gil_pread.safetensors")
+        expected = np.arange(16 * MIB, dtype=np.uint32)
+        save_np({"big": expected}, path)
+
+        def count_reads_with_python_progress(read_once, repeats=8):
+            samples = []
+            stop = threading.Event()
+
+            def monitor():
+                prev = time.perf_counter()
+                while not stop.is_set():
+                    now = time.perf_counter()
+                    if now - prev >= 0.0001:
+                        samples.append(now)
+                        prev = now
+
+            old_interval = sys.getswitchinterval()
+            sys.setswitchinterval(0.0005)
+            thread = threading.Thread(target=monitor)
+            thread.start()
+            windows = []
+            try:
+                for step in range(repeats):
+                    start = time.perf_counter()
+                    read_once()
+                    end = time.perf_counter()
+                    windows.append((start, end))
+            finally:
+                stop.set()
+                thread.join()
+                sys.setswitchinterval(old_interval)
+
+            # Trim 20% from each end so samples taken right before entering or
+            # after leaving the read cannot be mistaken for progress during it.
+            progressed = 0
+            for start, end in windows:
+                margin = 0.2 * (end - start)
+                interior = [s for s in samples if start + margin < s < end - margin]
+                if len(interior) >= 2:
+                    progressed += 1
+            return progressed
+
+        with safe_open(path, framework="numpy", backend="pread") as f:
+            self.assertGreaterEqual(
+                count_reads_with_python_progress(lambda: f.get_tensor("big")),
+                2,
+                "Expected Python threads to run while get_tensor reads with pread",
+            )
+            self.assertGreaterEqual(
+                count_reads_with_python_progress(lambda: f.get_slice("big")[:1024]),
+                2,
+                "Expected Python threads to run while get_slice reads with pread",
+            )
+            np.testing.assert_array_equal(f.get_tensor("big"), expected)
+
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            with safe_open(path, framework="pt", device="mps", backend="pread") as f:
+                # Warm up the Metal device once so initialization time does not dominate.
+                f.get_tensor("big")
+                self.assertGreaterEqual(
+                    count_reads_with_python_progress(lambda: f.get_tensor("big")),
+                    2,
+                    "Expected Python threads to run while MPS get_tensor reads with pread",
+                )
+                self.assertGreaterEqual(
+                    count_reads_with_python_progress(
+                        lambda: f.get_slice("big")[: 8 * MIB]
+                    ),
+                    2,
+                    "Expected Python threads to run while MPS get_slice reads with pread",
+                )
+
+    def test_multithreaded_pread_identical_bytes(self):
+        path = os.path.join(self.tempdir.name, "mt_pread.safetensors")
+        tensors = {
+            f"t{i}": torch.arange(i * 1000, i * 1000 + 256 * 1024, dtype=torch.int32)
+            for i in range(4)
+        }
+        save_file(tensors, path)
+
+        num_threads = 4
+        devices = ["cpu"]
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            devices.append("mps")
+
+        for device in devices:
+            barrier = threading.Barrier(num_threads)
+            with safe_open(path, framework="pt", device=device, backend="pread") as f:
+
+                def reader(worker_id):
+                    barrier.wait()
+                    full = {k: f.get_tensor(k) for k in tensors}
+                    sliced = {
+                        k: f.get_slice(k)[worker_id : worker_id + 128] for k in tensors
+                    }
+                    return full, sliced
+
+                with ThreadPoolExecutor(max_workers=num_threads) as pool:
+                    results = list(pool.map(reader, range(num_threads)))
+
+            for worker_id, (full, sliced) in enumerate(results):
+                for k, expected in tensors.items():
+                    self.assertTrue(
+                        torch.equal(full[k].cpu(), expected), (device, worker_id, k)
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            sliced[k].cpu(), expected[worker_id : worker_id + 128]
+                        ),
+                        (device, worker_id, k),
+                    )
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Cuda is not available")
 class PrefetchCudaTests(unittest.TestCase):
