@@ -5,7 +5,7 @@ from concurrent import futures
 import threading
 import numpy as np
 from safetensors import TensorSpec, safe_open, serialize_file
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file, save_file
 import time
 import os
 
@@ -121,6 +121,59 @@ class TestCase(unittest.TestCase):
             faulthandler.cancel_dump_traceback_later()
             # a FIFO is no safetensors file
             self.assertEqual(len(errors), 1)
+
+    def test_pread_get_tensor_and_slice_release_gil(self):
+        """Test that pread get_tensor and get_slice release the GIL and run concurrently."""
+        tensor = np.arange(50 * 1024 * 1024, dtype=np.uint32)
+        slice_len = tensor.shape[0] // 2
+        expected_slice = tensor[:slice_len]
+        num_threads = 4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file_name = os.path.join(tmp, "pread_gil.safetensors")
+            save_file({"tensor": tensor}, file_name)
+
+            def assert_concurrent(read_fn, expected):
+                windows = {}
+                outputs = {}
+                barrier = threading.Barrier(num_threads)
+
+                def reading_thread(thread_id):
+                    barrier.wait()
+                    start_time = time.monotonic()
+                    output = read_fn()
+                    end_time = time.monotonic()
+                    windows[thread_id] = (start_time, end_time)
+                    outputs[thread_id] = output
+
+                with futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
+                    futs = [
+                        executor.submit(reading_thread, i) for i in range(num_threads)
+                    ]
+                    for f in futs:
+                        f.result()
+
+                self.assertEqual(len(windows), num_threads)
+                latest_start = max(start for start, _ in windows.values())
+                earliest_end = min(end for _, end in windows.values())
+                self.assertLess(
+                    latest_start,
+                    earliest_end,
+                    f"Threads did not run concurrently - GIL may not be released. "
+                    f"Latest start: {latest_start}, Earliest end: {earliest_end}",
+                )
+                for thread_id, output in outputs.items():
+                    np.testing.assert_array_equal(
+                        output,
+                        expected,
+                        err_msg=f"tensor mismatch in thread {thread_id}",
+                    )
+
+            with safe_open(file_name, framework="numpy", backend="pread") as f:
+                assert_concurrent(lambda: f.get_tensor("tensor"), tensor)
+                assert_concurrent(
+                    lambda: f.get_slice("tensor")[:slice_len], expected_slice
+                )
 
 
 if __name__ == "__main__":
