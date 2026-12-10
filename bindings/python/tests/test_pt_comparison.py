@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -712,30 +713,23 @@ class TorchStorageViewTestCase(unittest.TestCase):
 
             num_threads = 8
             barrier = threading.Barrier(num_threads)
-            errors = []
 
             with safe_open(path, framework="pt", device="cpu") as f:
                 ref_ptrs = {name: f.get_tensor(name).data_ptr() for name in expected}
 
                 def worker():
-                    try:
-                        barrier.wait()
-                        for _ in range(20):
-                            for name, ref in expected.items():
-                                got = f.get_tensor(name)
-                                assert got.device == torch.device("cpu")
-                                assert got.dtype == ref.dtype
-                                assert got.shape == ref.shape
-                                assert torch.equal(got, ref)
-                                if ref.numel() > 0:
-                                    assert got.data_ptr() == ref_ptrs[name]
-                    except BaseException as exc:
-                        errors.append(exc)
+                    barrier.wait()
+                    for _ in range(20):
+                        for name, ref in expected.items():
+                            got = f.get_tensor(name)
+                            self.assertEqual(got.device, torch.device("cpu"))
+                            self.assertEqual(got.dtype, ref.dtype)
+                            self.assertEqual(got.shape, ref.shape)
+                            self.assertTrue(torch.equal(got, ref))
+                            if ref.numel() > 0:
+                                self.assertEqual(got.data_ptr(), ref_ptrs[name])
 
-                threads = [threading.Thread(target=worker) for _ in range(num_threads)]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join()
-
-            self.assertEqual(errors, [])
+                with ThreadPoolExecutor(max_workers=num_threads) as pool:
+                    futures = [pool.submit(worker) for _ in range(num_threads)]
+                    for future in futures:
+                        future.result()
