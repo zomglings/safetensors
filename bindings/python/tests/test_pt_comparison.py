@@ -1,5 +1,10 @@
+import gc
+import os
 import sys
+import tempfile
+import threading
 import unittest
+from unittest import mock
 
 import torch
 
@@ -575,3 +580,162 @@ class SliceTestCase(unittest.TestCase):
         with safe_open(local, framework="pt") as f:
             metadata = f.metadata()
         self.assertEqual(metadata, {"Something": "more"})
+
+
+class TorchStorageViewTestCase(unittest.TestCase):
+    def tensor_bytes(self, tensor):
+        return tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    def test_get_tensor_dtypes_and_edge_cases(self):
+        expected = {
+            "f32": torch.tensor(
+                [[1.25, -2.5, 0.0], [3.75, -0.125, 42.0]], dtype=torch.float32
+            ),
+            "bf16": torch.tensor([[1.5, -3.0], [0.25, 8.0]], dtype=torch.bfloat16),
+            "u8": torch.arange(16, dtype=torch.uint8),
+            "i64": torch.tensor(
+                [[-1, 0, 1], [1 << 40, -(1 << 40), 7]], dtype=torch.int64
+            ),
+            "empty_2d": torch.empty((2, 0), dtype=torch.float32),
+            "empty_1d": torch.empty((0,), dtype=torch.int64),
+            "scalar_f32": torch.tensor(3.5, dtype=torch.float32),
+            "scalar_bf16": torch.tensor(-2.25, dtype=torch.bfloat16),
+            "scalar_i64": torch.tensor(-99, dtype=torch.int64),
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "tensors.safetensors")
+            save_file(expected, path)
+
+            loaded = {}
+            with safe_open(path, framework="pt", device="cpu") as f:
+                for name in expected:
+                    loaded[name] = f.get_tensor(name)
+
+            # Tensors must remain valid after safe_open closes and releases its handle.
+            gc.collect()
+            for name, ref in expected.items():
+                got = loaded[name]
+                self.assertEqual(got.device, torch.device("cpu"))
+                self.assertEqual(got.dtype, ref.dtype)
+                self.assertEqual(got.shape, ref.shape)
+                self.assertTrue(got.is_contiguous())
+                self.assertTrue(torch.equal(got, ref))
+                self.assertEqual(self.tensor_bytes(got), self.tensor_bytes(ref))
+
+            with (
+                torch.inference_mode(),
+                safe_open(path, framework="pt", device="cpu") as f,
+            ):
+                got_inf = f.get_tensor("f32")
+                self.assertTrue(torch.equal(got_inf, expected["f32"]))
+
+            with (
+                torch.device("meta"),
+                safe_open(path, framework="pt", device="cpu") as f,
+            ):
+                got_meta_ctx = f.get_tensor("f32")
+                self.assertEqual(got_meta_ctx.device, torch.device("cpu"))
+                self.assertTrue(torch.equal(got_meta_ctx, expected["f32"]))
+
+            if hasattr(torch, "float4_e2m1fn_x2"):
+                fp4_ref = (
+                    torch.arange(16, dtype=torch.uint8)
+                    .view(torch.float4_e2m1fn_x2)
+                    .reshape(2, 8)
+                )
+                fp4_path = os.path.join(tmpdir, "fp4.safetensors")
+                save_file({"fp4": fp4_ref}, fp4_path)
+                with safe_open(fp4_path, framework="pt", device="cpu") as f:
+                    fp4_got = f.get_tensor("fp4")
+                    self.assertEqual(fp4_got.dtype, torch.float4_e2m1fn_x2)
+                    self.assertEqual(fp4_got.shape, fp4_ref.shape)
+                    self.assertEqual(
+                        self.tensor_bytes(fp4_got), self.tensor_bytes(fp4_ref)
+                    )
+
+    def test_get_tensor_zero_copy_aliases_file_storage(self):
+        expected = {
+            "a": torch.arange(24, dtype=torch.float32).reshape(4, 6),
+            "b": torch.arange(16, dtype=torch.bfloat16).reshape(4, 4),
+            "c": torch.arange(12, dtype=torch.int64).reshape(3, 4),
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "aliasing.safetensors")
+            save_file(expected, path)
+
+            with (
+                mock.patch.object(
+                    torch,
+                    "asarray",
+                    side_effect=AssertionError("torch.asarray must not be called"),
+                ),
+                safe_open(path, framework="pt", device="cpu") as f,
+            ):
+                first = f.get_tensor("a")
+                second = f.get_tensor("a")
+                self.assertEqual(first.data_ptr(), second.data_ptr())
+                self.assertEqual(first.untyped_storage().data_ptr(), first.data_ptr())
+                self.assertEqual(
+                    first.untyped_storage().nbytes(),
+                    first.numel() * first.element_size(),
+                )
+                self.assertEqual(first.storage_offset(), 0)
+
+                tensors = {name: f.get_tensor(name) for name in expected}
+                metas = {name: f.get_tensor_meta(name) for name in expected}
+                base_ptr = tensors["a"].data_ptr()
+                base_offset = metas["a"].data_offsets[0]
+                for name in expected:
+                    expected_delta = metas[name].data_offsets[0] - base_offset
+                    self.assertEqual(
+                        tensors[name].data_ptr() - base_ptr, expected_delta
+                    )
+
+                sliced = f.get_slice("a")[:]
+                self.assertEqual(sliced.data_ptr(), base_ptr)
+
+    def test_get_tensor_multithreaded_shared_handle(self):
+        expected = {
+            "f32": torch.randn((16, 16), dtype=torch.float32),
+            "bf16": torch.randn((16, 16), dtype=torch.bfloat16),
+            "u8": torch.arange(64, dtype=torch.uint8),
+            "i64": torch.arange(-32, 32, dtype=torch.int64),
+            "empty": torch.empty((0, 4), dtype=torch.float32),
+            "scalar": torch.tensor(7.25, dtype=torch.float32),
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "threaded.safetensors")
+            save_file(expected, path)
+
+            num_threads = 8
+            barrier = threading.Barrier(num_threads)
+            errors = []
+
+            with safe_open(path, framework="pt", device="cpu") as f:
+                ref_ptrs = {name: f.get_tensor(name).data_ptr() for name in expected}
+
+                def worker():
+                    try:
+                        barrier.wait()
+                        for _ in range(20):
+                            for name, ref in expected.items():
+                                got = f.get_tensor(name)
+                                assert got.device == torch.device("cpu")
+                                assert got.dtype == ref.dtype
+                                assert got.shape == ref.shape
+                                assert torch.equal(got, ref)
+                                if ref.numel() > 0:
+                                    assert got.data_ptr() == ref_ptrs[name]
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+            self.assertEqual(errors, [])

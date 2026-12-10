@@ -1257,7 +1257,6 @@ impl Open {
                 let version = Version::from_string(&version).map_err(SafetensorError::new_err)?;
 
                 // Untyped storage only exists for versions over 1.11.0
-                // Same for torch.asarray which is necessary for zero-copy tensor
                 if version >= Version::new(1, 11, 0) {
                     // storage = torch.ByteStorage.from_file(filename, shared=False,
                     // size=size).untyped()
@@ -1750,13 +1749,6 @@ impl Open {
                 Python::attach(|py| -> PyResult<Py<PyAny>> {
                     let torch = get_module(py, &TORCH_MODULE)?;
                     let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, false)?;
-                    let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
-                    let device: Py<PyAny> = self.device.clone().into_pyobject(py)?.into();
-                    let kwargs = [
-                        (intern!(py, "dtype"), torch_uint8),
-                        (intern!(py, "device"), device),
-                    ]
-                    .into_py_dict(py)?;
                     let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                     let mut shape = info.shape.to_vec();
                     if info.dtype == Dtype::F4 {
@@ -1770,6 +1762,7 @@ impl Open {
                     }
                     let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
 
+                    let nbytes = info.data_offsets.1 - info.data_offsets.0;
                     let start = (info.data_offsets.0 + self.offset) as isize;
                     let stop = (info.data_offsets.1 + self.offset) as isize;
                     let slice = PySlice::new(py, start, stop, 1);
@@ -1784,11 +1777,10 @@ impl Open {
                     let sys = PyModule::import(py, intern!(py, "sys"))?;
                     let byteorder: String = sys.getattr(intern!(py, "byteorder"))?.extract()?;
 
-                    let mut tensor = torch
-                        .getattr(intern!(py, "asarray"))?
-                        .call((storage_slice,), Some(&kwargs))?
-                        .getattr(intern!(py, "view"))?
-                        .call((), Some(&view_kwargs))?;
+                    let mut tensor =
+                        torch_tensor_from_storage_slice(py, torch, storage_slice, nbytes)?
+                            .getattr(intern!(py, "view"))?
+                            .call((), Some(&view_kwargs))?;
 
                     if byteorder == "big" {
                         let inplace_kwargs =
@@ -1826,6 +1818,10 @@ impl Open {
                     }
 
                     tensor = tensor.getattr(intern!(py, "reshape"))?.call1((shape,))?;
+                    if self.device != Device::Cpu {
+                        let device: Py<PyAny> = self.device.clone().into_pyobject(py)?.into();
+                        tensor = tensor.call_method1(intern!(py, "to"), (device,))?;
+                    }
                     Ok(tensor.into_pyobject(py)?.into())
                 })
             }
@@ -2655,12 +2651,11 @@ impl PySafeSlice {
             Storage::Torch(storage) => Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let torch = get_module(py, &TORCH_MODULE)?;
                 let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
-                let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
-                let kwargs = [(intern!(py, "dtype"), torch_uint8)].into_py_dict(py)?;
                 let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                 let shape = self.info.shape.to_vec();
                 let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
 
+                let nbytes = self.info.data_offsets.1 - self.info.data_offsets.0;
                 let start = (self.info.data_offsets.0 + self.offset) as isize;
                 let stop = (self.info.data_offsets.1 + self.offset) as isize;
                 let slice = PySlice::new(py, start, stop, 1);
@@ -2678,9 +2673,7 @@ impl PySafeSlice {
                 let sys = PyModule::import(py, intern!(py, "sys"))?;
                 let byteorder: String = sys.getattr(intern!(py, "byteorder"))?.extract()?;
 
-                let mut tensor = torch
-                    .getattr(intern!(py, "asarray"))?
-                    .call((storage_slice,), Some(&kwargs))?
+                let mut tensor = torch_tensor_from_storage_slice(py, torch, storage_slice, nbytes)?
                     .getattr(intern!(py, "view"))?
                     .call((), Some(&view_kwargs))?;
                 if byteorder == "big" {
@@ -2943,6 +2936,31 @@ fn parallel_pread(
             Ok(())
         })
     })
+}
+
+/// Build a 1-D `uint8` CPU tensor aliasing `storage_slice` directly.
+///
+/// Uses `torch.empty(0, ...).set_(...)` instead of `torch.asarray(...)` because
+/// `torch.asarray` reads the first element of the storage sequence to infer its
+/// shape, which faults cold memory-mapped file pages while holding the Python
+/// Global Interpreter Lock (GIL).
+fn torch_tensor_from_storage_slice<'py>(
+    py: Python<'py>,
+    torch: &PyBound<'py, PyModule>,
+    storage_slice: PyBound<'py, PyAny>,
+    nbytes: usize,
+) -> PyResult<PyBound<'py, PyAny>> {
+    let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
+    let cpu_device: Py<PyAny> = "cpu".into_pyobject(py)?.into();
+    let empty_kwargs = [
+        (intern!(py, "dtype"), torch_uint8),
+        (intern!(py, "device"), cpu_device),
+    ]
+    .into_py_dict(py)?;
+    torch
+        .getattr(intern!(py, "empty"))?
+        .call((0usize,), Some(&empty_kwargs))?
+        .call_method1(intern!(py, "set_"), (storage_slice, 0usize, (nbytes,)))
 }
 
 /// Storage shape for torch tensors. F4 packs two elements per byte, so the
